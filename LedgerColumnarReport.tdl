@@ -1,0 +1,682 @@
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;  LEDGER COLUMNAR EXTRACTION REPORT
+;;  Version  : 1.0
+;;  Platform : Tally Prime 2.x / Tally ERP 9 (6.6+)
+;;  Purpose  : Extracts voucher data in flat columnar rows for every group
+;;             at ledger level — one row per expense ledger entry per voucher.
+;;
+;;  Columns  : S.No | Date | Vch No | Vch Type | Ledger Name | Group Name
+;;             Party Name | GSTIN | Reg Type | Ref No | Ref Date
+;;             Expense Amt | Taxable Amt | CGST | SGST | IGST | CESS
+;;             TDS Section | TDS Amt | RCM Applicable | RCM Amt | Net Amt
+;;
+;;  Usage    : Load via F12 > TDL Configuration or via Company > TDL/Add-on
+;;             Filter by Group Name (e.g. "Indirect Expenses") and date range
+;;             Press Alt+E to export to Excel / CSV for analysis
+;;
+;;  Customise: Search "CUSTOMISE:" below and adjust ledger group names
+;;             to match your company's chart of accounts.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+
+;;=============================================================================
+;; 1. MENU INTEGRATION
+;;=============================================================================
+
+[#Menu: Gateway of Tally]
+    Add : Item : !! : -
+    Add : Item : Ledger Columnar Report : Display : LCR Main Report
+
+
+;;=============================================================================
+;; 2. USER-CONFIGURABLE VARIABLES
+;;    CUSTOMISE: Adjust defaults to suit your company.
+;;=============================================================================
+
+[System: Variable]
+    ;; Date range — defaults to current financial year
+    LCR From Date       : Date    : $$SVCurrentCompany:StartingFrom
+    LCR To Date         : Date    : $$MachineDate
+
+    ;; Group to analyse — leave blank ("") to show all expense groups
+    ;; Examples: "Indirect Expenses", "Direct Expenses", "Purchase Accounts"
+    LCR Group Filter    : String  : "Indirect Expenses"
+
+    ;; Voucher types to include — leave blank to include all types
+    ;; Examples: "Purchase", "Journal", "Payment"
+    LCR Vch Type Filter : String  : ""
+
+    ;; CUSTOMISE: Tally standard tax parent groups
+    ;; Change if your company uses custom group names for tax ledgers
+    LCR Duties Group    : String  : "Duties & Taxes"
+
+    ;; CUSTOMISE: TDS group name used in your chart of accounts
+    ;; Common values: "Duties & Taxes", "Current Liabilities"
+    LCR TDS Group       : String  : "Duties & Taxes"
+
+    ;; CUSTOMISE: Keywords used in ledger names to identify GST/TDS/RCM
+    ;; These are checked with $$InString — case insensitive in most versions
+    LCR TDS Keyword     : String  : "TDS"
+    LCR RCM Keyword     : String  : "RCM"
+
+
+;;=============================================================================
+;; 3. FILTER FORMULAS
+;;=============================================================================
+
+[System: Formula]
+
+    ;; --- Date range filter applied on voucher collection ---
+    LCR Date Filter     : $Date >= ##LCR From Date AND $Date <= ##LCR To Date
+
+    ;; --- Voucher type filter (skipped when LCR Vch Type Filter is blank) ---
+    LCR VchType Filter  : ##LCR Vch Type Filter = "" OR
+                          $VoucherTypeName = ##LCR Vch Type Filter
+
+    ;; --- Identifies whether a ledger entry is a "tax" entry to be excluded
+    ;;     from the expense rows (CGST/SGST/IGST/CESS/TDS ledgers)
+    ;;     CUSTOMISE: add your custom tax group names here if needed
+    LCR Is Tax Entry    : $$IsGroupInGroup:($Parent:Ledger:$LedgerName):##LCR Duties Group
+
+    ;; --- Identifies the party ledger row (credit side / contra entry) ---
+    LCR Is Party Entry  : $LedgerName = $PartyLedgerName
+
+    ;; --- Group filter: shows entry only if ledger belongs to selected group
+    ;;     (or if filter is blank, shows all non-tax/non-party entries)
+    LCR Group Match     : ##LCR Group Filter = "" OR
+                          $Parent:Ledger:$LedgerName = ##LCR Group Filter OR
+                          $$IsGroupInGroup:($Parent:Ledger:$LedgerName):##LCR Group Filter
+
+    ;; --- Master filter applied on AllLedgerEntries via Walk ---
+    LCR Expense Filter  : NOT $$IsEmpty:$LedgerName AND
+                          NOT LCR Is Tax Entry AND
+                          NOT LCR Is Party Entry AND
+                          LCR Group Match
+
+
+;;=============================================================================
+;; 4. COLLECTIONS
+;;=============================================================================
+
+;; ---- Base voucher collection (date + vch-type filtered) ----
+[Collection: LCR Voucher Col]
+    Type    : Vouchers
+    Filter  : LCR Date Filter, LCR VchType Filter
+    Fetch   : Date, VoucherNumber, VoucherTypeName, PartyLedgerName,
+              Narration,
+              AllLedgerEntries.LedgerName,
+              AllLedgerEntries.Amount,
+              AllLedgerEntries.IsDeemedPositive,
+              AllLedgerEntries.BillAllocations.Name,
+              AllLedgerEntries.BillAllocations.BillDate,
+              AllLedgerEntries.BillAllocations.Amount,
+              GSTTaxDetails.TaxType,
+              GSTTaxDetails.TaxRate,
+              GSTTaxDetails.Amount,
+              GSTTaxDetails.AssessableValue
+
+;; ---- Expense entry collection (one row per expense ledger per voucher) ----
+;;     Walk drills into AllLedgerEntries; parent voucher fields like $Date,
+;;     $VoucherNumber, $PartyLedgerName resolve via TDL's ancestor chain.
+;;     GSTTaxDetails and BillAllocations are accessed from the same parent
+;;     voucher via $$CollectionField in the field definitions below.
+[Collection: LCR Entry Col]
+    Source Collection : LCR Voucher Col
+    Walk              : AllLedgerEntries
+    Filter            : LCR Expense Filter
+
+
+;;=============================================================================
+;; 5. REPORT  →  FORM  →  PARTS
+;;=============================================================================
+
+[Report: LCR Main Report]
+    Form        : LCR Main Form
+    Title       : "Ledger Columnar Extraction Report"
+    Auto        : No
+
+[Form: LCR Main Form]
+    Parts       : LCR Filter Part, LCR Grid Part
+    Height      : 100% Page
+    Width       : 100% Page
+    XMLTag      : "LEDGER_COLUMNAR_REPORT"
+    Buttons     : LCR Btn Export, LCR Btn Refresh
+
+
+;;=============================================================================
+;; 6. FILTER / PARAMETER PART
+;;=============================================================================
+
+[Part: LCR Filter Part]
+    Lines   : LCR Filter Line1, LCR Filter Line2
+    Border  : Thin Bottom
+
+[Line: LCR Filter Line1]
+    Fields  : LCR Lbl From, LCR Fld From Date,
+               LCR Lbl To,   LCR Fld To Date,
+               LCR Lbl Group, LCR Fld Group,
+               LCR Lbl VchType, LCR Fld VchType
+    Local   : Field : Default : Indent : 1
+
+[Line: LCR Filter Line2]
+    Fields  : LCR Lbl FilterInfo
+    Color   : Grey
+
+[Field: LCR Lbl From]
+    Use     : Name Field
+    Set as  : "From :"
+    Width   : 5% Page
+
+[Field: LCR Fld From Date]
+    Use     : Short Date Field
+    Label   : "From Date"
+    Storage : LCR From Date
+    Width   : 9% Page
+
+[Field: LCR Lbl To]
+    Use     : Name Field
+    Set as  : "  To :"
+    Width   : 4% Page
+
+[Field: LCR Fld To Date]
+    Use     : Short Date Field
+    Label   : "To Date"
+    Storage : LCR To Date
+    Width   : 9% Page
+
+[Field: LCR Lbl Group]
+    Use     : Name Field
+    Set as  : "  Group :"
+    Width   : 6% Page
+
+[Field: LCR Fld Group]
+    Use         : Name Field
+    Label       : "Ledger Group"
+    Storage     : LCR Group Filter
+    Tables      : Groups
+    Show Table  : Always
+    Width       : 16% Page
+
+[Field: LCR Lbl VchType]
+    Use     : Name Field
+    Set as  : "  Vch Type :"
+    Width   : 8% Page
+
+[Field: LCR Fld VchType]
+    Use         : Name Field
+    Label       : "Voucher Type (blank=All)"
+    Storage     : LCR Vch Type Filter
+    Tables      : Voucher Type
+    Show Table  : Always
+    Width       : 16% Page
+
+[Field: LCR Lbl FilterInfo]
+    Use     : Name Field
+    Set as  : "Tip: Leave Group blank to extract ALL groups. Press Alt+E to export to Excel."
+    Width   : 100% Page
+    Color   : Blue
+
+
+;;=============================================================================
+;; 7. MAIN GRID PART
+;;=============================================================================
+
+[Part: LCR Grid Part]
+    Lines   : LCR Title Line, LCR Data Line, LCR Total Line
+    Repeat  : LCR Data Line : LCR Entry Col
+    Scroll  : Vertical
+    XMLTag  : "DATA"
+
+
+;;=============================================================================
+;; 8. TITLE LINE
+;;=============================================================================
+
+[Line: LCR Title Line]
+    Fields  : LCR T SNo,   LCR T Date,    LCR T VchNo,  LCR T VchType,
+               LCR T Ledg,  LCR T Group,   LCR T Party,
+               LCR T GSTIN, LCR T RegType, LCR T RefNo,  LCR T RefDate,
+               LCR T Narr,
+               LCR T ExpAmt, LCR T TaxAmt,
+               LCR T CGST,  LCR T SGST,   LCR T IGST,   LCR T CESS,
+               LCR T TDSSec, LCR T TDSAmt,
+               LCR T RCMApp, LCR T RCMAmt,
+               LCR T NetAmt
+    Border  : Thin Top, Thin Bottom
+    Local   : Field : Default : Bold     : Yes
+    Local   : Field : Default : Align    : Centre
+    Local   : Field : Default : Color    : White
+    Local   : Field : Default : BG Color : Dark Cyan
+
+;;--- Title field definitions ---
+
+[Field: LCR T SNo]
+    Use     : Name Field ;  Set as  : "S.No"     ; Width : 3% Page
+
+[Field: LCR T Date]
+    Use     : Name Field ;  Set as  : "Date"     ; Width : 6% Page
+
+[Field: LCR T VchNo]
+    Use     : Name Field ;  Set as  : "Vch No"   ; Width : 8% Page
+
+[Field: LCR T VchType]
+    Use     : Name Field ;  Set as  : "Vch Type" ; Width : 7% Page
+
+[Field: LCR T Ledg]
+    Use     : Name Field ;  Set as  : "Ledger Name"  ; Width : 12% Page
+
+[Field: LCR T Group]
+    Use     : Name Field ;  Set as  : "Group"        ; Width : 9% Page
+
+[Field: LCR T Party]
+    Use     : Name Field ;  Set as  : "Party Name"   ; Width : 11% Page
+
+[Field: LCR T GSTIN]
+    Use     : Name Field ;  Set as  : "GSTIN"        ; Width : 9% Page
+
+[Field: LCR T RegType]
+    Use     : Name Field ;  Set as  : "Reg Type"     ; Width : 7% Page
+
+[Field: LCR T RefNo]
+    Use     : Name Field ;  Set as  : "Ref No"       ; Width : 8% Page
+
+[Field: LCR T RefDate]
+    Use     : Name Field ;  Set as  : "Ref Date"     ; Width : 6% Page
+
+[Field: LCR T Narr]
+    Use     : Name Field ;  Set as  : "Narration"    ; Width : 10% Page
+
+[Field: LCR T ExpAmt]
+    Use     : Name Field ;  Set as  : "Expense Amt"  ; Width : 8% Page
+
+[Field: LCR T TaxAmt]
+    Use     : Name Field ;  Set as  : "Taxable Amt"  ; Width : 8% Page
+
+[Field: LCR T CGST]
+    Use     : Name Field ;  Set as  : "CGST"         ; Width : 6% Page
+
+[Field: LCR T SGST]
+    Use     : Name Field ;  Set as  : "SGST/UTGST"   ; Width : 7% Page
+
+[Field: LCR T IGST]
+    Use     : Name Field ;  Set as  : "IGST"         ; Width : 6% Page
+
+[Field: LCR T CESS]
+    Use     : Name Field ;  Set as  : "CESS"         ; Width : 5% Page
+
+[Field: LCR T TDSSec]
+    Use     : Name Field ;  Set as  : "TDS Section"  ; Width : 7% Page
+
+[Field: LCR T TDSAmt]
+    Use     : Name Field ;  Set as  : "TDS Amt"      ; Width : 6% Page
+
+[Field: LCR T RCMApp]
+    Use     : Name Field ;  Set as  : "RCM?"         ; Width : 4% Page
+
+[Field: LCR T RCMAmt]
+    Use     : Name Field ;  Set as  : "RCM Amt"      ; Width : 6% Page
+
+[Field: LCR T NetAmt]
+    Use     : Name Field ;  Set as  : "Net Payable"  ; Width : 8% Page
+
+
+;;=============================================================================
+;; 9. DATA LINE
+;;=============================================================================
+
+[Line: LCR Data Line]
+    Fields  : LCR D SNo,   LCR D Date,    LCR D VchNo,  LCR D VchType,
+               LCR D Ledg,  LCR D Group,   LCR D Party,
+               LCR D GSTIN, LCR D RegType, LCR D RefNo,  LCR D RefDate,
+               LCR D Narr,
+               LCR D ExpAmt, LCR D TaxAmt,
+               LCR D CGST,  LCR D SGST,   LCR D IGST,   LCR D CESS,
+               LCR D TDSSec, LCR D TDSAmt,
+               LCR D RCMApp, LCR D RCMAmt,
+               LCR D NetAmt
+    XMLTag  : "ROW"
+
+
+;;=============================================================================
+;; 10. DATA FIELD DEFINITIONS
+;;=============================================================================
+
+;; S.No — increments per line displayed
+[Field: LCR D SNo]
+    Use     : Number Field
+    Set as  : $$Line
+    Width   : 3% Page
+    Align   : Right
+    XMLTag  : "SNO"
+
+;; Date — resolved from parent voucher (ancestor chain)
+[Field: LCR D Date]
+    Use     : Short Date Field
+    Set as  : $Date
+    Width   : 6% Page
+    XMLTag  : "DATE"
+
+;; Voucher Number
+[Field: LCR D VchNo]
+    Use     : Name Field
+    Set as  : $VoucherNumber
+    Width   : 8% Page
+    XMLTag  : "VOUCHER_NUMBER"
+
+;; Voucher Type
+[Field: LCR D VchType]
+    Use     : Name Field
+    Set as  : $VoucherTypeName
+    Width   : 7% Page
+    XMLTag  : "VOUCHER_TYPE"
+
+;; Expense Ledger Name (current AllLedgerEntries context)
+[Field: LCR D Ledg]
+    Use     : Name Field
+    Set as  : $LedgerName
+    Width   : 12% Page
+    XMLTag  : "LEDGER_NAME"
+
+;; Parent group of the expense ledger
+[Field: LCR D Group]
+    Use     : Name Field
+    Set as  : $Parent:Ledger:$LedgerName
+    Width   : 9% Page
+    XMLTag  : "GROUP_NAME"
+
+;; Party name from parent voucher
+[Field: LCR D Party]
+    Use     : Name Field
+    Set as  : $PartyLedgerName
+    Width   : 11% Page
+    XMLTag  : "PARTY_NAME"
+
+;; GSTIN from party ledger master
+;; CUSTOMISE: In Tally ERP 9 use $LedgerGSTRegistrationNo if needed
+[Field: LCR D GSTIN]
+    Use     : Name Field
+    Set as  : $GSTRegistrationNo:Ledger:$PartyLedgerName
+    Width   : 9% Page
+    XMLTag  : "GSTIN"
+
+;; GST Registration Type of the party
+;; Values: Regular, Unregistered, Consumer, Composition, etc.
+[Field: LCR D RegType]
+    Use     : Name Field
+    Set as  : $RegistrationType:Ledger:$PartyLedgerName
+    Width   : 7% Page
+    XMLTag  : "REG_TYPE"
+
+;; Bill / Reference Number — first bill allocation on the expense entry
+[Field: LCR D RefNo]
+    Use     : Name Field
+    Set as  : $$CollectionField:"Name":"First":"BillAllocations"
+    Width   : 8% Page
+    XMLTag  : "REF_NO"
+
+;; Bill / Reference Date
+[Field: LCR D RefDate]
+    Use     : Short Date Field
+    Set as  : $$CollectionField:"BillDate":"First":"BillAllocations"
+    Width   : 6% Page
+    XMLTag  : "REF_DATE"
+
+;; Narration from parent voucher
+[Field: LCR D Narr]
+    Use     : Name Field
+    Set as  : $Narration
+    Width   : 10% Page
+    XMLTag  : "NARRATION"
+
+;; ---------------------------------------------------------------------------
+;; AMOUNTS
+;; ---------------------------------------------------------------------------
+
+;; Expense Amount — absolute value of the entry amount
+;; IsDeemedPositive=Yes means debit; Amount will be negative in Tally's
+;; internal sign convention, so $$AbsAmt gives the true debit figure.
+[Field: LCR D ExpAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:$Amount
+    Align   : Right
+    Width   : 8% Page
+    XMLTag  : "EXPENSE_AMT"
+
+;; Taxable / Assessable Value — from GSTTaxDetails (CGST row carries it)
+;; GSTTaxDetails is a sub-collection of the parent voucher; $$CollectionField
+;; searches within the nearest ancestor owning that collection name.
+[Field: LCR D TaxAmt]
+    Use     : Amount Field
+    Set as  : $$CollectionField:"AssessableValue":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CGST"""
+    Align   : Right
+    Width   : 8% Page
+    XMLTag  : "TAXABLE_AMT"
+
+;; CGST Amount
+[Field: LCR D CGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CGST""")
+    Align   : Right
+    Width   : 6% Page
+    XMLTag  : "CGST_AMT"
+
+;; SGST / UTGST Amount
+[Field: LCR D SGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""SGST/UTGST""")
+    Align   : Right
+    Width   : 7% Page
+    XMLTag  : "SGST_AMT"
+
+;; IGST Amount
+[Field: LCR D IGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""IGST""")
+    Align   : Right
+    Width   : 6% Page
+    XMLTag  : "IGST_AMT"
+
+;; CESS Amount
+[Field: LCR D CESS]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CESS""")
+    Align   : Right
+    Width   : 5% Page
+    XMLTag  : "CESS_AMT"
+
+;; TDS Section — name of the TDS ledger in this voucher (first match)
+;; CUSTOMISE: Adjust the InString keyword if your TDS ledgers use a
+;;            different naming convention, e.g., "194C", "194J", etc.
+[Field: LCR D TDSSec]
+    Use     : Name Field
+    Set as  : $$CollectionField:"LedgerName":"First":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR TDS Keyword"
+    Width   : 7% Page
+    XMLTag  : "TDS_SECTION"
+
+;; TDS Amount — sum of amounts for ledgers whose names contain the TDS keyword
+[Field: LCR D TDSAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR TDS Keyword")
+    Align   : Right
+    Width   : 6% Page
+    XMLTag  : "TDS_AMT"
+
+;; RCM Applicable — Yes if any ledger entry name contains the RCM keyword
+;; CUSTOMISE: Change ##LCR RCM Keyword or check a specific ledger name
+[Field: LCR D RCMApp]
+    Use     : Logical Field
+    Set as  : $$CollectionField:"LedgerName":"Count":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR RCM Keyword" > 0
+    Width   : 4% Page
+    Align   : Centre
+    XMLTag  : "RCM_APPLICABLE"
+
+;; RCM Amount — sum of entries whose ledger name contains the RCM keyword
+[Field: LCR D RCMAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR RCM Keyword")
+    Align   : Right
+    Width   : 6% Page
+    XMLTag  : "RCM_AMT"
+
+;; Net Payable = Expense + GST - TDS
+;; = ExpAmt + (CGST+SGST+IGST+CESS) - TDS
+[Field: LCR D NetAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:$Amount +
+               $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails") -
+               $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+               "$$InString:$LedgerName:##LCR TDS Keyword")
+    Align   : Right
+    Width   : 8% Page
+    Bold    : Yes
+    XMLTag  : "NET_PAYABLE"
+
+
+;;=============================================================================
+;; 11. TOTAL / FOOTER LINE
+;;=============================================================================
+
+[Line: LCR Total Line]
+    Fields  : LCR Tot Label,
+               LCR Tot ExpAmt, LCR Tot TaxAmt,
+               LCR Tot CGST,   LCR Tot SGST, LCR Tot IGST, LCR Tot CESS,
+               LCR Tot TDSAmt, LCR Tot RCMAmt, LCR Tot NetAmt
+    Border  : Thin Top, Thin Bottom
+    Local   : Field : Default : Bold  : Yes
+    Local   : Field : Default : Align : Right
+    Local   : Field : Default : Color : Dark Cyan
+
+[Field: LCR Tot Label]
+    Use     : Name Field
+    Set as  : "TOTALS"
+    Width   : 71% Page
+    Align   : Left
+
+;; Each total field uses $$CollectionField on the flat entry collection
+[Field: LCR Tot ExpAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"LCR Entry Col")
+    Width   : 8% Page
+
+[Field: LCR Tot TaxAmt]
+    Use     : Amount Field
+    ;; Assessable value across all expense entries — derived indirectly via GSTTaxDetails
+    Set as  : $$CollectionField:"AssessableValue":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CGST"""
+    Width   : 8% Page
+
+[Field: LCR Tot CGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CGST""")
+    Width   : 6% Page
+
+[Field: LCR Tot SGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""SGST/UTGST""")
+    Width   : 7% Page
+
+[Field: LCR Tot IGST]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""IGST""")
+    Width   : 6% Page
+
+[Field: LCR Tot CESS]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails" : \
+              "$TaxType = ""CESS""")
+    Width   : 5% Page
+
+[Field: LCR Tot TDSAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR TDS Keyword")
+    Width   : 6% Page
+
+[Field: LCR Tot RCMAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+              "$$InString:$LedgerName:##LCR RCM Keyword")
+    Width   : 6% Page
+
+[Field: LCR Tot NetAmt]
+    Use     : Amount Field
+    Set as  : $$AbsAmt:($$CollectionField:"Amount":"Sum":"LCR Entry Col") +
+               $$AbsAmt:($$CollectionField:"Amount":"Sum":"GSTTaxDetails") -
+               $$AbsAmt:($$CollectionField:"Amount":"Sum":"AllLedgerEntries" : \
+               "$$InString:$LedgerName:##LCR TDS Keyword")
+    Width   : 8% Page
+
+
+;;=============================================================================
+;; 12. BUTTONS
+;;=============================================================================
+
+[Button: LCR Btn Export]
+    Title   : "Export to Excel"
+    Key     : Alt + E
+    Action  : Export : LCR Main Report : SDF
+    ;; Use SDF (Structured Data Format) for Excel-compatible columnar export.
+    ;; XMLTag attributes on the report / line / fields drive the XML export
+    ;; path when exporting as XML (Alt+E > XML format in Tally Prime).
+
+[Button: LCR Btn Refresh]
+    Title   : "Refresh"
+    Key     : F5
+    Action  : Refresh
+
+
+;;=============================================================================
+;; 13. PRINT / EXPORT CONFIGURATION
+;;=============================================================================
+
+[#Report: LCR Main Report]
+    ;; Makes the report exportable as XML (structured) in Tally Prime
+    ;; The XMLTag attributes on Form / Part / Line / Field drive the schema.
+    Print    : LCR Print Config
+
+[Report: LCR Print Config]
+    Title    : "Ledger Columnar Extraction Report"
+    Form     : LCR Main Form
+
+
+;;=============================================================================
+;;  QUICK REFERENCE — COLUMNS PRODUCED
+;;=============================================================================
+;;
+;;  S.No        Sequential line number
+;;  Date        Voucher date
+;;  Vch No      Voucher number
+;;  Vch Type    Purchase / Journal / Payment etc.
+;;  Ledger Name Name of the expense ledger in this row
+;;  Group       Parent group of the expense ledger
+;;  Party Name  Party (creditor / debtor) from the voucher header
+;;  GSTIN       GSTIN of the party from ledger master
+;;  Reg Type    GST registration type (Regular / URD / Composition …)
+;;  Ref No      Bill / Reference number from bill allocations
+;;  Ref Date    Bill / Reference date
+;;  Narration   Voucher narration
+;;  Expense Amt Debit amount of this expense ledger entry
+;;  Taxable Amt Assessable / taxable value from GST details
+;;  CGST        CGST amount (from GSTTaxDetails)
+;;  SGST/UTGST  SGST or UTGST amount
+;;  IGST        IGST amount
+;;  CESS        CESS amount
+;;  TDS Section Name of the TDS ledger (identified by "TDS" keyword)
+;;  TDS Amt     Total TDS deducted in the voucher
+;;  RCM?        Yes / No — whether an RCM ledger exists in the voucher
+;;  RCM Amt     Amount of RCM ledger entry
+;;  Net Payable Expense + GST − TDS
+;;
+;;=============================================================================
